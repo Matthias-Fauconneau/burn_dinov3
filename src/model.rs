@@ -266,7 +266,7 @@ impl Attention {
             q = Self::apply_rope(q, sin, cos);
             k = Self::apply_rope(k, sin, cos);
         }
-        let out = module::attention(q, k, v, None, None, Default::default());
+        let out = module::attention(q, k, v, None, None, Default::default(), Default::default());
         let out = out.swap_dims(1, 2).reshape([batch_size, seq_len, dim]);
         self.drop_out.forward(self.proj.forward(out))
     }

@@ -24,10 +24,10 @@ wgpu = ["burn/wgpu"]
 webgpu = ["burn/webgpu"]
 
 [dependencies]
-burn = { version = "0.22.1", default-features = false }
+burn = { git = "https://github.com/tracel-ai/burn", default-features = false }
 
 [dev-dependencies]
-burn = { version = "0.22.1", features = ["flex", "pytorch", "safetensors", "optim"] }
+burn = { git = "https://github.com/tracel-ai/burn", features = ["flex", "pytorch", "safetensors", "optim"] }
 
 [[example]]
 name = "load"
