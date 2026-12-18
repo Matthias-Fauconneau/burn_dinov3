@@ -1215,13 +1215,148 @@ mod pytorch_tests {
     }
 }
 
+fn parse_json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                match *bytes.get(i)? {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(bytes.get(i + 1..i + 5)?).ok()?;
+                        let code = u16::from_str_radix(hex, 16).ok()?;
+                        i += 4;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if bytes.get(i + 1..i + 3) != Some(b"\\u") {
+                                return None;
+                            }
+                            let low_hex = std::str::from_utf8(bytes.get(i + 3..i + 7)?).ok()?;
+                            let low = u16::from_str_radix(low_hex, 16).ok()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let scalar = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10)
+                                    | (u32::from(low) - 0xDC00));
+                            out.push(char::from_u32(scalar)?);
+                            i += 6;
+                        } else {
+                            out.push(char::from_u32(u32::from(code))?);
+                        }
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            _ => {
+                let s = std::str::from_utf8(&bytes[i..]).ok()?;
+                let ch = s.chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn extract_json_top_level_string(json: &str, key: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    let mut depth: usize = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                i += 1;
+            }
+            b'"' => {
+                let (text, next) = parse_json_string(bytes, i)?;
+                i = next;
+                if depth == 1 && text == key {
+                    let mut j = i;
+                    while matches!(bytes.get(j), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b':') {
+                        j += 1;
+                        while matches!(bytes.get(j), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                            j += 1;
+                        }
+                        let (value, _) = parse_json_string(bytes, j)?;
+                        return Some(value);
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn resolve_cargo_target_dir() -> std::path::PathBuf {
+    use std::{
+        env,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    if let Ok(output) = Command::new(cargo)
+        .args(["metadata", "--format-version=1", "--no-deps"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        && output.status.success()
+        && let Ok(stdout) = String::from_utf8(output.stdout)
+        && let Some(dir) = extract_json_top_level_string(&stdout, "target_directory")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+
+    env::var_os("CARGO_TARGET_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))
+}
+
+#[test]
+fn target_directory_parser_handles_nesting_and_escapes() {
+    let sample = r#"{
+        "nested": { "target_directory": "/wrong/nested" },
+        "packages": ["target_directory"],
+        "target_directory": "/home/ai/target\\dir \"quoted\" \u0041"
+    }"#;
+    assert_eq!(
+        extract_json_top_level_string(sample, "target_directory").as_deref(),
+        Some(r#"/home/ai/target\dir "quoted" A"#)
+    );
+    assert!(resolve_cargo_target_dir().is_absolute() || resolve_cargo_target_dir().ends_with("target"));
+}
+
 #[cfg(feature = "pytorch")]
 #[test]
 #[ignore = "requires Python with PyTorch and the dinov3 Python package"]
 fn pytorch_cpu_parity_for_convnext_tiny_and_small() {
     use std::{
         env, fs,
-        path::{Path, PathBuf},
+        path::PathBuf,
         process::{self, Command},
     };
 
@@ -1314,9 +1449,7 @@ with torch.inference_mode():
 
     let device = env::var_os("BURN_DEVICE").map_or_else(Device::flex, |_| Device::default());
     let python = env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
-    let target_root = env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+    let target_root = resolve_cargo_target_dir();
     let temp_dir = target_root
         .join("tmp-builds")
         .join(format!("convnext-parity-{}", process::id()));
